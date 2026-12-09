@@ -411,6 +411,31 @@ async fn redirect_paths_are_where_the_application_saw_the_request() {
 }
 
 #[tokio::test]
+async fn redirects_keep_the_port_a_trusted_proxy_forwards() {
+    let app = app();
+
+    app.get("/redirect/url")
+        .with_ip([10, 0, 0, 1])
+        .header("x-forwarded-proto", "https")
+        .header("x-forwarded-host", "app.example.com")
+        .header("x-forwarded-port", "8443")
+        .await
+        .assert_redirect_to("https://app.example.com:8443/dashboard");
+    app.post("/back")
+        .with_ip([10, 0, 0, 1])
+        .header("x-forwarded-proto", "https")
+        .header("x-forwarded-host", "app.example.com")
+        .header("x-forwarded-port", "8443")
+        .header("referer", "https://app.example.com:8443/posts/1/edit")
+        .await
+        .assert_redirect_to("https://app.example.com:8443/posts/1/edit");
+    app.get("/redirect/url")
+        .header("x-forwarded-port", "8443")
+        .await
+        .assert_redirect_to("http://localhost/dashboard");
+}
+
+#[tokio::test]
 async fn absolute_urls_are_requested_at_their_host() {
     let app = app();
 

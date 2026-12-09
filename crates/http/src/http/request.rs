@@ -906,7 +906,8 @@ fn matches_type(accept: &str, kind: &str) -> bool {
 ///
 /// Behind a chain of proxies, the `X-Forwarded-*` headers list one value for each hop, and the
 /// first value is the one the client used. The kernel has already removed the headers of
-/// untrusted proxies.
+/// untrusted proxies. A forwarded port replaces the host's port, and is left out when it is the
+/// scheme's default, as Laravel does.
 ///
 /// This function skips a malformed host and falls back to the next header or to the URI's
 /// authority. Otherwise, a host such as `example.com:@evil.com` would pass for `example.com` in
@@ -920,6 +921,7 @@ pub fn origin(headers: &HeaderMap, uri: &Uri) -> String {
 pub fn lazy_origin(headers: &HeaderMap, uri: &Uri) -> LazyOrigin {
     const X_FORWARDED_PROTO: header::HeaderName = header::HeaderName::from_static("x-forwarded-proto");
     const X_FORWARDED_HOST: header::HeaderName = header::HeaderName::from_static("x-forwarded-host");
+    const X_FORWARDED_PORT: header::HeaderName = header::HeaderName::from_static("x-forwarded-port");
 
     let first_forwarded = |name| {
         headers
@@ -935,7 +937,19 @@ pub fn lazy_origin(headers: &HeaderMap, uri: &Uri) -> LazyOrigin {
         .or_else(|| uri.scheme_str())
         .unwrap_or("http");
 
-    if let Some(forwarded_host) = first_forwarded(X_FORWARDED_HOST).filter(|host| is_valid_host(host)) {
+    let origin = host_origin(scheme, first_forwarded(X_FORWARDED_HOST), headers, uri);
+
+    match first_forwarded(X_FORWARDED_PORT)
+        .and_then(|port| port.parse::<u16>().ok())
+        .filter(|port| *port != 0)
+    {
+        Some(port) => LazyOrigin::from_owned_host(scheme, with_port(origin.host_str(), scheme, port)),
+        None => origin,
+    }
+}
+
+fn host_origin(scheme: &str, forwarded_host: Option<&str>, headers: &HeaderMap, uri: &Uri) -> LazyOrigin {
+    if let Some(forwarded_host) = forwarded_host.filter(|host| is_valid_host(host)) {
         return LazyOrigin::from_owned_host(scheme, forwarded_host.to_owned());
     }
 
@@ -954,6 +968,21 @@ pub fn lazy_origin(headers: &HeaderMap, uri: &Uri) -> LazyOrigin {
     }
 
     LazyOrigin::from_static_host(scheme, "localhost")
+}
+
+fn with_port(host: &str, scheme: &str, port: u16) -> String {
+    let host = crate::http::middleware::hosts::host_of(host);
+    let default_port = match scheme.to_ascii_lowercase().as_str() {
+        "https" => Some(443),
+        "http" => Some(80),
+        _ => None,
+    };
+
+    if default_port == Some(port) {
+        host.to_owned()
+    } else {
+        format!("{host}:{port}")
+    }
 }
 
 fn is_valid_host(value: &str) -> bool {
@@ -1085,6 +1114,44 @@ mod tests {
         headers.insert("x-forwarded-host", "example.com, internal".parse().unwrap());
 
         assert_eq!(origin(&headers, &Uri::from_static("/")), "https://example.com");
+    }
+
+    #[rstest]
+    #[case::forwarded_host(Some("example.com"), None, "8443", "https://example.com:8443")]
+    #[case::replaces_the_host_port(Some("example.com:8000"), None, "8443", "https://example.com:8443")]
+    #[case::default_port_is_left_out(Some("example.com:8000"), None, "443", "https://example.com")]
+    #[case::host_header(None, Some("localhost:8000"), "443", "https://localhost")]
+    #[case::first_hop(Some("example.com"), None, "8443, 80", "https://example.com:8443")]
+    #[case::ipv6(Some("[::1]:8000"), None, "8443", "https://[::1]:8443")]
+    #[case::non_default_port_80(Some("example.com"), None, "80", "https://example.com:80")]
+    #[case::not_a_port(Some("example.com:8000"), None, "abc", "https://example.com:8000")]
+    #[case::port_zero(Some("example.com:8000"), None, "0", "https://example.com:8000")]
+    fn root_uses_the_forwarded_port(
+        #[case] forwarded_host: Option<&str>,
+        #[case] host: Option<&str>,
+        #[case] port: &str,
+        #[case] expected: &str,
+    ) {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-proto", "https".parse().unwrap());
+        headers.insert("x-forwarded-port", port.parse().unwrap());
+        if let Some(forwarded_host) = forwarded_host {
+            headers.insert("x-forwarded-host", forwarded_host.parse().unwrap());
+        }
+        if let Some(host) = host {
+            headers.insert(header::HOST, host.parse().unwrap());
+        }
+
+        assert_eq!(origin(&headers, &Uri::from_static("/")), expected);
+    }
+
+    #[test]
+    fn plain_http_leaves_out_port_80() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, "example.com:8080".parse().unwrap());
+        headers.insert("x-forwarded-port", "80".parse().unwrap());
+
+        assert_eq!(origin(&headers, &Uri::from_static("/")), "http://example.com");
     }
 
     struct Read {
