@@ -907,7 +907,7 @@ fn matches_type(accept: &str, kind: &str) -> bool {
 /// Behind a chain of proxies, the `X-Forwarded-*` headers list one value for each hop, and the
 /// first value is the one the client used. The kernel has already removed the headers of
 /// untrusted proxies. A forwarded port replaces the host's port, and is left out when it is the
-/// scheme's default, as Laravel does.
+/// scheme's default.
 ///
 /// This function skips a malformed host and falls back to the next header or to the URI's
 /// authority. Otherwise, a host such as `example.com:@evil.com` would pass for `example.com` in
@@ -940,10 +940,11 @@ pub fn lazy_origin(headers: &HeaderMap, uri: &Uri) -> LazyOrigin {
     let origin = host_origin(scheme, first_forwarded(X_FORWARDED_HOST), headers, uri);
 
     match first_forwarded(X_FORWARDED_PORT)
+        .filter(|port| port.bytes().all(|byte| byte.is_ascii_digit()))
         .and_then(|port| port.parse::<u16>().ok())
         .filter(|port| *port != 0)
     {
-        Some(port) => LazyOrigin::from_owned_host(scheme, with_port(origin.host_str(), scheme, port)),
+        Some(port) => with_port(origin, port),
         None => origin,
     }
 }
@@ -970,19 +971,18 @@ fn host_origin(scheme: &str, forwarded_host: Option<&str>, headers: &HeaderMap, 
     LazyOrigin::from_static_host(scheme, "localhost")
 }
 
-fn with_port(host: &str, scheme: &str, port: u16) -> String {
-    let host = crate::http::middleware::hosts::host_of(host);
-    let default_port = match scheme.to_ascii_lowercase().as_str() {
-        "https" => Some(443),
-        "http" => Some(80),
-        _ => None,
-    };
+fn with_port(origin: LazyOrigin, port: u16) -> LazyOrigin {
+    let current = origin.host_str();
+    let host = crate::http::middleware::hosts::host_of(current);
 
-    if default_port == Some(port) {
-        host.to_owned()
-    } else {
-        format!("{host}:{port}")
+    if matches!((origin.scheme_str(), port), ("https", 443) | ("http", 80)) {
+        if host.len() == current.len() {
+            return origin;
+        }
+        return LazyOrigin::from_owned_host(origin.scheme_str(), host.to_owned());
     }
+
+    LazyOrigin::from_owned_host(origin.scheme_str(), format!("{host}:{port}"))
 }
 
 fn is_valid_host(value: &str) -> bool {
@@ -1120,11 +1120,13 @@ mod tests {
     #[case::forwarded_host(Some("example.com"), None, "8443", "https://example.com:8443")]
     #[case::replaces_the_host_port(Some("example.com:8000"), None, "8443", "https://example.com:8443")]
     #[case::default_port_is_left_out(Some("example.com:8000"), None, "443", "https://example.com")]
+    #[case::default_port_keeps_portless_host(None, Some("example.com"), "443", "https://example.com")]
     #[case::host_header(None, Some("localhost:8000"), "443", "https://localhost")]
     #[case::first_hop(Some("example.com"), None, "8443, 80", "https://example.com:8443")]
     #[case::ipv6(Some("[::1]:8000"), None, "8443", "https://[::1]:8443")]
     #[case::non_default_port_80(Some("example.com"), None, "80", "https://example.com:80")]
     #[case::not_a_port(Some("example.com:8000"), None, "abc", "https://example.com:8000")]
+    #[case::signed_port(Some("example.com:8000"), None, "+8443", "https://example.com:8000")]
     #[case::port_zero(Some("example.com:8000"), None, "0", "https://example.com:8000")]
     fn root_uses_the_forwarded_port(
         #[case] forwarded_host: Option<&str>,
