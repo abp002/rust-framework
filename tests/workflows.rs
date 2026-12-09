@@ -1718,6 +1718,8 @@ mod database {
         }
     }
 
+    const EARLY_WAKEUP_JOBS_TABLE: &str = "workflow_early_wakeup_jobs";
+
     async fn queued_application(url: String) -> Application {
         let app = Application::configure()
             .for_testing(env!("CARGO_MANIFEST_DIR"))
@@ -1728,22 +1730,42 @@ mod database {
                     .database
                     .connections
                     .insert("primary".into(), DatabaseConnection::new(url));
-                config.queue.add_connection("database", DatabaseQueue::new());
+                config
+                    .queue
+                    .add_connection("database", DatabaseQueue::new().table(EARLY_WAKEUP_JOBS_TABLE));
                 config.queue.default = "database".into();
             })
             .with_services(|services| {
                 services.instance(Records::default());
             })
             .create();
-        app.scope(async || migrate_queue(&db::default_connection()?).await)
-            .await
-            .unwrap();
+        app.scope(async || {
+            let connection = db::default_connection()?;
+            migrate(&connection).await?;
+            connection.schema().drop_if_exists(EARLY_WAKEUP_JOBS_TABLE).await?;
+            connection
+                .schema()
+                .create(EARLY_WAKEUP_JOBS_TABLE, |table| {
+                    table.id();
+                    table.string("queue");
+                    table.long_text("payload");
+                    table.integer("attempts").default(0);
+                    table.timestamp("reserved_at").nullable();
+                    table.timestamp("available_at");
+                    table.timestamp("created_at");
+                })
+                .await
+        })
+        .await
+        .unwrap();
 
         app
     }
 
     async fn job_count(app: &Application) -> u64 {
-        app.scope(async || db::table("jobs").count().await).await.unwrap()
+        app.scope(async || db::table(EARLY_WAKEUP_JOBS_TABLE).count().await)
+            .await
+            .unwrap()
     }
 
     async fn early_wake_up_reschedules_instead_of_hanging(app: Application) {
@@ -1759,9 +1781,13 @@ mod database {
 
         let wake_at = info.wake_at().unwrap();
         let early = wake_at.checked_sub(std::time::Duration::from_millis(500)).unwrap();
-        app.scope(async || db::table("jobs").update(db::values! { available_at: early }).await)
-            .await
-            .unwrap();
+        app.scope(async || {
+            db::table(EARLY_WAKEUP_JOBS_TABLE)
+                .update(db::values! { available_at: early })
+                .await
+        })
+        .await
+        .unwrap();
         app.travel_to(early);
         app.command("queue:work --stop-when-empty").await.assert_successful();
         let info = app.scope(async || workflow::find(id).await).await.unwrap().unwrap();
@@ -1826,9 +1852,13 @@ mod database {
         .unwrap();
 
         let early = wake_at.checked_sub(std::time::Duration::from_secs(20)).unwrap();
-        app.scope(async || db::table("jobs").update(db::values! { available_at: early }).await)
-            .await
-            .unwrap();
+        app.scope(async || {
+            db::table(EARLY_WAKEUP_JOBS_TABLE)
+                .update(db::values! { available_at: early })
+                .await
+        })
+        .await
+        .unwrap();
         app.travel_to(early);
         app.command("queue:work --stop-when-empty").await.assert_successful();
 
